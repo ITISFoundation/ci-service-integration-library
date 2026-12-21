@@ -25,6 +25,10 @@ class IncorrectImageMapping(BaseAppException):
         )
 
 
+class ImageNotMappedError(BaseAppException, ValueError):
+    """raised when a built image has no entry in the registry local_to_test mapping"""
+
+
 class CommandFailedException(BaseAppException):
     """raised if a command fails"""
 

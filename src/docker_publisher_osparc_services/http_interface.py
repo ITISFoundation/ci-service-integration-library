@@ -1,6 +1,6 @@
 import httpx
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Dict, Mapping, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Mapping, Optional, Set, Tuple
 
 from httpx import AsyncClient, Response, codes
 from tenacity import (
@@ -80,11 +80,30 @@ class GreenRunNotVisibleYetError(Exception):
     transiently serve stale/incomplete (but valid, HTTP 200) results"""
 
 
-async def _github_scan_pages_for_green_run(
-    repo_path: str, headers: Dict[str, str], branch: str, branch_hash: str
+def _github_run_matches_commit(
+    run: Dict[str, Any], branch: str, branch_hash: str
+) -> bool:
+    # the run was triggered by this exact commit on this exact branch
+    return (
+        run["head_commit"]["id"] == branch_hash and run["head_branch"] == branch
+    )
+
+
+def _github_run_is_green(run: Dict[str, Any], branch: str, branch_hash: str) -> bool:
+    if not _github_run_matches_commit(run, branch, branch_hash):
+        return False
+    return run["status"] == "completed" and run["conclusion"] == "success"
+
+
+async def _github_scan_pages(
+    repo_path: str,
+    headers: Dict[str, str],
+    branch: str,
+    branch_hash: str,
+    matches: Callable[[Dict[str, Any], str, str], bool],
 ) -> Optional[Dict[str, Any]]:
-    """scan ALL pages of the workflow-runs list looking for a completed
-    successful run on branch_hash; returns the run or None"""
+    """scan ALL pages of the workflow-runs list looking for the first run
+    accepted by `matches`; returns the run or None"""
     url: Optional[str] = f"https://api.github.com/repos/{repo_path}/actions/runs"
     params = {"per_page": "100", "branch": branch}
 
@@ -95,18 +114,21 @@ async def _github_scan_pages_for_green_run(
         params = None
 
         for run in runs.get("workflow_runs", []):
-            if (
-                run["head_commit"]["id"] == branch_hash
-                and run["head_branch"] == branch
-                and run["status"] == "completed"
-                and run["conclusion"] == "success"
-            ):
+            if matches(run, branch, branch_hash):
                 return run
 
         # not on this page: follow GitHub's 'next' link to keep scanning
         url = result.links.get("next", {}).get("url")
 
     return None
+
+
+async def _github_scan_pages_for_green_run(
+    repo_path: str, headers: Dict[str, str], branch: str, branch_hash: str
+) -> Optional[Dict[str, Any]]:
+    return await _github_scan_pages(
+        repo_path, headers, branch, branch_hash, _github_run_is_green
+    )
 
 
 @retry(
@@ -139,6 +161,16 @@ async def github_did_last_repo_run_pass(
             repo_path, headers, repo_model.branch, branch_hash
         )
     except GreenRunNotVisibleYetError as err:
+        # a run for this commit exists but is not green: the CI is red, not missing
+        any_run = await _github_scan_pages(
+            repo_path,
+            headers,
+            repo_model.branch,
+            branch_hash,
+            _github_run_matches_commit,
+        )
+        if any_run is not None:
+            return False
         raise GreenCIMissingError(
             repo_url=repo_model.http_url_to_repo,
             target_brach=repo_model.branch,
@@ -210,6 +242,14 @@ async def gitlab_did_last_repo_run_pass(
     }
 
     found_pipelines = await _gitlab_request(url, headers=headers)
+
+    if not found_pipelines:
+        # no pipeline ever ran for this commit: CI is missing, not red
+        raise GreenCIMissingError(
+            repo_url=repo_model.http_url_to_repo,
+            target_brach=repo_model.branch,
+            branch_hash=branch_hash,
+        )
 
     # scan for the biggest pipeline id (most recent run)
     index_pipeline_id = [(k, x["id"]) for k, x in enumerate(found_pipelines)]
